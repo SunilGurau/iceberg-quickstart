@@ -1,0 +1,96 @@
+# Apache Iceberg playground
+#
+#   spark-iceberg : Spark 3.5 + Iceberg 1.8 runtime + Jupyter (notebooks, Spark UIs)
+#   rest          : Iceberg REST catalog - maps table name -> current metadata.json
+#   rustfs        : S3-compatible object store (MinIO-compatible) holding all files
+#   createbucket  : one-shot job that creates the `warehouse` bucket, then exits
+#
+# Start:  docker compose up -d        Stop: docker compose down
+# Reset all data:                     docker compose down -v
+name: iceberg-playground
+
+x-aws-env: &aws-env
+  AWS_ACCESS_KEY_ID: admin
+  AWS_SECRET_ACCESS_KEY: password
+  AWS_REGION: us-east-1
+
+services:
+  spark-iceberg:
+    image: tabulario/spark-iceberg:latest      # Spark 3.5.5 + Iceberg 1.8.1
+    container_name: spark-iceberg
+    depends_on:
+      rest:
+        condition: service_started
+      createbucket:
+        condition: service_completed_successfully
+    networks: [iceberg_net]
+    volumes:
+      - ./notebooks:/home/iceberg/notebooks/notebooks
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    environment:
+      <<: *aws-env
+    ports:
+      - "8888:8888"   # Jupyter
+      - "8090:8080"   # Spark master UI (host 8090, since 8080 is often taken)
+      - "4040:4040"   # Spark UI of the Thrift (JDBC) server started by the image
+      - "4041:4041"   # Spark UI of the first running notebook (jobs, stages, SQL plans)
+      - "4042:4042"   # ...of a second notebook running at the same time
+      - "18080:18080" # Spark history server
+      - "10000:10000" # Spark Thrift server (JDBC: jdbc:hive2://localhost:10000)
+
+  rest:
+    image: apache/iceberg-rest-fixture:1.8.1   # keep in step with the Iceberg version in spark-iceberg
+    container_name: iceberg-rest
+    user: root            # so it can write the catalog DB into the named volume
+    networks: [iceberg_net]
+    volumes:
+      - rest-catalog:/catalog
+    ports:
+      - "8181:8181"
+    environment:
+      <<: *aws-env
+      # Persist the catalog in SQLite (the default is in-memory). SQLite allows one writer at a time,
+      # so use a single pooled connection: concurrent commits queue up instead of hitting SQLITE_BUSY.
+      CATALOG_URI: jdbc:sqlite:/catalog/iceberg_catalog.db?journal_mode=WAL&busy_timeout=30000
+      CATALOG_CLIENTS: "1"
+      CATALOG_WAREHOUSE: s3://warehouse/wh/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://rustfs:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    container_name: rustfs
+    networks: [iceberg_net]
+    environment:
+      RUSTFS_ACCESS_KEY: admin
+      RUSTFS_SECRET_KEY: password
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+    volumes:
+      - rustfs-data:/data
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console (login admin / password)
+
+  createbucket:
+    image: amazon/aws-cli:latest
+    container_name: createbucket
+    depends_on: [rustfs]
+    networks: [iceberg_net]
+    environment:
+      <<: *aws-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until aws --endpoint-url http://rustfs:9000 s3 ls >/dev/null 2>&1; do echo 'waiting for rustfs...'; sleep 1; done
+        aws --endpoint-url http://rustfs:9000 s3 mb s3://warehouse 2>/dev/null || true
+        echo 'bucket ready'
+
+volumes:
+  rustfs-data:
+  rest-catalog:
+
+networks:
+  iceberg_net:

@@ -1,0 +1,113 @@
+# Apache Iceberg Playground
+
+A local, fully containerised lab for learning how **Apache Iceberg** works under the hood. It includes Spark, a REST catalog, S3-compatible object storage and 11 hands-on Jupyter notebooks, one per topic.
+
+```
+ ┌──────────────── docker network ─────────────────────────────────────────────┐
+ │                                                                             │
+ │  spark-iceberg ── "where is table X?" ──►  rest   (Iceberg REST catalog)    │
+ │  Spark 3.5 + Iceberg 1.8                                                    │
+ │  Jupyter, PyIceberg ─ read/write files ─►  rustfs (S3-compatible storage)   │
+ │                                                                             │
+ └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Service | Image | Purpose |
+|---|---|---|
+| `spark-iceberg` | `tabulario/spark-iceberg` | Spark 3.5.5, Iceberg 1.8.1 runtime, Jupyter, PyIceberg, DuckDB |
+| `rest` | `apache/iceberg-rest-fixture:1.8.1` | Iceberg REST catalog: stores the pointer to each table's current `metadata.json` (SQLite, persisted) |
+| `rustfs` | `rustfs/rustfs` | S3-compatible object store holding all data and metadata files |
+| `createbucket` | `amazon/aws-cli` | one-shot job that creates the `warehouse` bucket |
+
+## Requirements
+
+* Docker Desktop (or Docker Engine + Compose v2)
+* ~4 GB free RAM, ~5 GB disk for images
+
+## Quick start
+
+```bash
+docker compose up -d          # first run pulls ~3 GB of images
+```
+
+Then open **http://localhost:8888** and start with `00_setup_and_architecture.ipynb`.
+
+| What | URL | Login |
+|---|---|---|
+| Jupyter | http://localhost:8888 | none |
+| Spark application UI (running notebook) | http://localhost:4041 (4042 for a second one; 4040 is the Thrift server) | |
+| Spark master UI | http://localhost:8090 | |
+| Spark history server | http://localhost:18080 | |
+| RustFS console: browse the raw files | http://localhost:9001 | `admin` / `password` |
+| REST catalog API | http://localhost:8181/v1/namespaces | |
+| Spark Thrift (JDBC) | `jdbc:hive2://localhost:10000` | |
+
+## Notebooks
+
+Each notebook creates its own tables in the `demo.lab` namespace and can be run independently and repeatedly.
+
+| # | Notebook | Topics |
+|---|---|---|
+| 00 | [Setup & architecture](notebooks/00_setup_and_architecture.ipynb) | how Spark, the catalog and storage fit together; the REST API; a first table |
+| 01 | [Table anatomy](notebooks/01_table_anatomy.ipynb) | metadata.json → manifest list → manifests → Parquet, read by hand; column stats; metadata tables |
+| 02 | [Writes & row-level ops](notebooks/02_writes_and_row_level_ops.ipynb) | INSERT / UPDATE / DELETE / MERGE / INSERT OVERWRITE; copy-on-write vs merge-on-read; position delete files |
+| 03 | [Time travel & rollback](notebooks/03_time_travel_and_rollback.ipynb) | `VERSION AS OF`, `TIMESTAMP AS OF`, diffs, rollback, set-current, cherry-pick |
+| 04 | [Schema evolution](notebooks/04_schema_evolution.ipynb) | field IDs; add / drop / rename / reorder / widen; why there's no "zombie" data; `mergeSchema` |
+| 05 | [Partitioning](notebooks/05_partitioning.ipynb) | hidden partitioning, transforms, scan-planning pruning, partition evolution, bucketing |
+| 06 | [Branches, tags & WAP](notebooks/06_branches_tags_wap.ipynb) | git-like refs, branch writes, fast-forward, write-audit-publish |
+| 07 | [Table maintenance](notebooks/07_table_maintenance.ipynb) | small files, bin-pack / sort / z-order compaction, manifests, snapshot expiry, orphan files |
+| 08 | [Incremental reads & CDC](notebooks/08_incremental_reads_and_cdc.ipynb) | incremental scans, `changes` table, changelog views, net changes, CDC → MERGE |
+| 09 | [PyIceberg & DuckDB](notebooks/09_pyiceberg_and_duckdb.ipynb) | the same tables without Spark: create, append, scan, evolve; interop both ways |
+| 10 | [Concurrency & commits](notebooks/10_concurrency_and_commits.ipynb) | optimistic concurrency, REST commit requirements, 409 conflicts, retries, isolation levels |
+
+`notebooks/iceberg_helpers.py` contains small helpers the notebooks use to look underneath Iceberg: `list_files`, `tree`, `read_json`, `manifest_list`, `manifest_entries` (with decoded column stats), `files_scanned` (scan-planning pruning), `snapshots`, `files`.
+
+## Project layout
+
+```
+.
+├── docker-compose.yml        # the 4 services
+├── conf/
+│   └── spark-defaults.conf   # how Spark is wired to Iceberg (read it, it is commented)
+└── notebooks/                # mounted into the container: edits are saved on your machine
+    ├── 00_… – 10_….ipynb
+    └── iceberg_helpers.py
+```
+
+## Day-to-day commands
+
+```bash
+docker compose up -d                 # start
+docker compose stop                  # stop, keep data
+docker compose down                  # remove containers, keep data (volume rustfs-data)
+docker compose down -v               # remove containers AND all table data (full reset)
+docker compose logs -f spark-iceberg # logs
+docker exec -it spark-iceberg spark-sql      # Spark SQL shell (catalog `demo` is the default)
+docker exec -it spark-iceberg pyspark        # PySpark shell
+```
+
+Run every notebook headless, e.g. to check the setup works:
+
+```bash
+docker exec -w /home/iceberg/notebooks/notebooks spark-iceberg \
+  bash -c 'for nb in [01]*.ipynb; do jupyter nbconvert --to notebook --execute --output-dir /tmp/out "$nb"; done'
+```
+
+(In Git Bash on Windows, prefix with `MSYS_NO_PATHCONV=1`.)
+
+## Notes & troubleshooting
+
+* **Port already in use.** Change the host side of the mapping in `docker-compose.yml` (e.g. `"8889:8888"`). The Spark master UI is on host port 8090 because 8080 is commonly taken.
+* **Persistence.** Table files live in the `rustfs-data` volume and the catalog (a SQLite DB) in the `rest-catalog` volume, so both survive `docker compose down`. Use `docker compose down -v` to start completely fresh.
+* **Versions are pinned together.** The REST fixture is pinned to `1.8.1` to match the Iceberg runtime in the Spark image. Newer fixtures reject the `%1F` namespace separator older clients send when resolving metadata tables like `t.snapshots` (HTTP 400 "Suspicious Path Character").
+* **`remove_orphan_files` procedure.** It lists files through a Hadoop FileSystem, and this image has no Hadoop S3 connector. Notebook 07 implements the same reachability diff by hand, which also shows how it works.
+* **Spark caches table metadata (~30 s).** After changing a table from another client (e.g. PyIceberg), run `REFRESH TABLE demo.lab.<t>`.
+* **Why RustFS instead of MinIO?** The official Iceberg quickstart uses MinIO, but MinIO no longer publishes public container images. RustFS is S3- and MinIO-compatible (console on :9001).
+* Credentials (`admin` / `password`) are for local use only.
+
+## Further reading
+
+* Iceberg table spec: https://iceberg.apache.org/spec/
+* Spark integration docs (DDL, writes, procedures, metadata tables): https://iceberg.apache.org/docs/latest/spark-getting-started/
+* REST catalog OpenAPI: https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml
+* PyIceberg: https://py.iceberg.apache.org/
