@@ -12,6 +12,7 @@ const state = {
   busy: false,
   pins: [],                 // [{path, kind, color}]
   presence: {},             // snapshot_id -> path -> {state, ...}
+  ghosts: [],               // pinned manifests NOT referenced by the viewed snapshot (drawn faded)
   view: { x: 0, y: 0, k: 1 },
   viewInitialised: false,
 };
@@ -77,11 +78,33 @@ async function loadTree() {
   const tree = await api(`/api/tables/${encodeURIComponent(state.table)}/tree${q}`);
   state.tree = tree;
   state.pointer = tree.catalog.metadata_location;
+  await loadGhosts();
   renderTree();
   renderModeInfo();
   await refreshPresence();       // renders timeline + pin list
   if (!state.viewInitialised) { fitView(true); state.viewInitialised = true; }
   openFromHash();
+}
+
+// Pinned manifests that the viewed snapshot does not reference: fetch them so they can be drawn as ghosts
+async function loadGhosts() {
+  const t = state.tree;
+  if (!t || !t.snapshot) { state.ghosts = []; return; }
+  const inView = new Set(t.manifests.map((m) => m.path));
+  const wanted = state.pins.filter((p) => p.kind === "manifest" && !inView.has(p.path));
+  state.ghosts = await Promise.all(wanted.map((p) =>
+    api(`/api/tables/${encodeURIComponent(state.table)}/manifest?path=${encodeURIComponent(p.path)}`)
+      .catch(() => ({ path: p.path, found: false, exists_in_storage: false, referenced_by: [] }))
+      .then((g) => ({ entries: [], ...g, ghost: true }))));
+}
+
+const allManifests = () => (state.tree ? state.tree.manifests.concat(state.ghosts) : []);
+
+// For a ghost: the nearest snapshots (by sequence number) before / after the viewed one that reference it
+function ghostNeighbours(g) {
+  const seq = state.tree.snapshot.sequence_number;
+  const refs = [...(g.referenced_by || [])].sort((a, b) => a.sequence_number - b.sequence_number);
+  return { prev: refs.filter((r) => r.sequence_number < seq).pop(), next: refs.find((r) => r.sequence_number > seq), refs };
 }
 
 function lineage(tree) {
@@ -94,7 +117,7 @@ function lineage(tree) {
 
 const MARK_TEXT = { added: "+", removed: "×", present: "", absent: "" };
 const STATE_LABEL = {
-  manifest: { added: "written by this snapshot", present: "reused from an earlier snapshot", absent: "not part of this snapshot" },
+  manifest: { added: "written by this snapshot", present: "reused from an earlier snapshot", absent: "not referenced by this snapshot (drawn faded)" },
   file: { added: "added by this snapshot", present: "carried over (still live)", removed: "removed by this snapshot", absent: "not part of this snapshot" },
 };
 
@@ -142,9 +165,7 @@ function renderTimeline() {
   $("#timelineNote").textContent = note;
   document.querySelectorAll(".snap").forEach((el) =>
     el.addEventListener("click", () => {
-      const id = el.dataset.id;
-      state.selectedSnapshot = id === String(state.tree.metadata.current_snapshot_id) ? null : id;
-      loadTree().catch((e) => toast(e.message));
+      gotoSnapshot(el.dataset.id);
     })
   );
   const sel = document.querySelector(".snap.sel");
@@ -179,7 +200,7 @@ function renderTree() {
   const t = state.tree;
   const el = $("#tree");
   const snap = t.snapshot;
-  const rows = Math.max(1, t.manifests.length);
+  const rows = Math.max(1, t.manifests.length + state.ghosts.length);
   const span = `grid-row: 1 / span ${rows}`;
   let html = "";
 
@@ -265,6 +286,37 @@ function renderTree() {
     html += `<div class="files" style="grid-row:${i + 1}">${files || '<div class="muted">(no entries)</div>'}${more}</div>`;
   });
 
+  state.ghosts.forEach((g, gi) => {
+    const i = t.manifests.length + gi;
+    const pd = pinDecor(g.path);
+    const nb = g.found ? ghostNeighbours(g) : null;
+    let facts;
+    if (!g.found) facts = kv([["status", "no snapshot references it any more"], ["file", g.exists_in_storage ? "still in storage" : "deleted"]]);
+    else facts = kv([
+      ["written by", shortId(g.added_snapshot_id)],
+      ["last used by", nb.prev ? `${shortId(nb.prev.snapshot_id)} · seq ${nb.prev.sequence_number}` : "—"],
+      ["next used by", nb.next ? `${shortId(nb.next.snapshot_id)} · seq ${nb.next.sequence_number}` : "—"],
+      ["used by", `${nb.refs.length} snapshot${nb.refs.length === 1 ? "" : "s"}`],
+    ]);
+    html += `<div class="node n-manifest ghost ${g.content === "DELETES" ? "deletes" : ""} ${pd.cls}" style="grid-row:${i + 1};${pd.style}" data-node="manifest" data-idx="${i}" data-path="${esc(g.path)}" data-kind="manifest">
+        ${PIN_BTN}${pd.tag}
+        <div class="kind">Pinned · not in this snapshot</div>
+        <div class="name">${esc(middle(fileName(g.path), 30))}</div>
+        ${facts}
+        <div class="badges"><span class="badge ghost">NOT REFERENCED</span>${g.found && !g.exists_in_storage ? '<span class="badge missing">file gone</span>' : ""}</div>
+      </div>`;
+    const files = (g.entries || []).map((e, j) => {
+      const fd = pinDecor(e.file_path);
+      const isDel = e.content !== "DATA";
+      return `<div class="node n-file ghost ${isDel ? "delfile" : ""} ${fd.cls}" style="${fd.style}" data-node="file" data-idx="${i}" data-j="${j}" data-path="${esc(e.file_path)}" data-kind="file">
+          ${PIN_BTN}${fd.tag}
+          <div class="name" title="${esc(relPath(e.file_path))}">${esc(middle(fileName(e.file_path), 36))}</div>
+          <div class="meta">${isDel ? "position deletes" : "data"} · ${e.record_count} row${e.record_count === 1 ? "" : "s"} · listed in this manifest as ${e.status}</div>
+        </div>`;
+    }).join("");
+    html += `<div class="files ghost-files" style="grid-row:${i + 1}">${files}</div>`;
+  });
+
   el.innerHTML = html;
   drawEdges();
   bindNodes();
@@ -293,6 +345,19 @@ function drawEdges() {
   link(q('[data-node="catalog"]'), q('[data-node="metadata"]'), "#475569", { w: 2 });
   link(q('[data-node="metadata"]'), q('[data-node="mlist"]'), "#2563eb", { w: 2 });
   tree.querySelectorAll('[data-node="manifest"]').forEach((mn) => {
+    if (mn.classList.contains("ghost")) {
+      // not referenced by this snapshot's manifest list: dotted link with a cross in the middle
+      const a = q('[data-node="mlist"]');
+      if (a) {
+        const p = worldRect(a, tree), r = worldRect(mn, tree);
+        const x1 = p.r, y1 = Math.min(p.cy, p.t + 40), x2 = r.l, y2 = r.cy, dx = Math.max(24, (x2 - x1) / 2);
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        paths.push(`<path d="M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}" stroke="#94a3b8" stroke-width="1.4" fill="none" stroke-dasharray="2 4" opacity=".8"/>`);
+        paths.push(`<circle cx="${mx}" cy="${my}" r="8" fill="#fff" stroke="#94a3b8"/><path d="M${mx - 3.5},${my - 3.5} L${mx + 3.5},${my + 3.5} M${mx + 3.5},${my - 3.5} L${mx - 3.5},${my + 3.5}" stroke="#64748b" stroke-width="1.6"/>`);
+      }
+      tree.querySelectorAll(`[data-node="file"][data-idx="${mn.dataset.idx}"]`).forEach((fn) => link(mn, fn, "#94a3b8", { w: 1.1, dash: "2 4", o: 0.6 }));
+      return;
+    }
     link(q('[data-node="mlist"]'), mn, "#7c3aed");
     tree.querySelectorAll(`[data-node="file"][data-idx="${mn.dataset.idx}"]`).forEach((fn) => {
       const st = fn.classList.contains("added") ? "#16a34a" : fn.classList.contains("deleted") ? "#dc2626" : "#94a3b8";
@@ -466,6 +531,7 @@ function togglePin(path, kind) {
     state.pins.push({ path, kind, color });
   }
   savePins();
+  state.ghosts = state.ghosts.filter((g) => state.pins.some((p) => p.path === g.path));   // unpinned ghosts vanish
   renderTree();
   refreshPresence().catch((e) => toast(e.message));
 }
@@ -508,7 +574,7 @@ function renderPins() {
       if (un) { togglePin(un.dataset.unpin); return; }
       const node = document.querySelector(`#tree [data-path="${cssPath(el.dataset.path)}"]`);
       if (node) centreOn(node);
-      else toast("Not part of the snapshot you are viewing. The markers in the timeline show where it appears.");
+      else toast("Not part of the snapshot you are viewing (pin its manifest to see it as a ghost). The timeline markers show where it appears.");
     }));
 }
 
@@ -582,8 +648,20 @@ async function showNode(d) {
     return;
   }
   if (d.node === "manifest") {
-    const mf = t.manifests[+d.idx];
-    setDetail(`<h2>${mf.content === "DELETES" ? "Delete" : "Data"} manifest</h2><div class="path">${esc(relPath(mf.path))}</div>
+    const mf = allManifests()[+d.idx];
+    if (mf.ghost && !mf.found) {
+      setDetail(`<h2>Pinned manifest</h2><div class="path">${esc(relPath(mf.path))}</div>
+        <p class="explain">No snapshot of the table references this manifest any more: the snapshots that used it have been expired. ${mf.exists_in_storage ? "The file is still in storage (an orphan until cleanup)." : "The file has been deleted from storage."}</p>`);
+      return;
+    }
+    const ghostInfo = mf.ghost ? (() => {
+      const nb = ghostNeighbours(mf);
+      return `<p class="explain" style="border-style:dashed"><b>Not referenced by snapshot ${esc(shortId(t.snapshot.snapshot_id))}.</b> This manifest is shown because it is pinned. Snapshots that reference it (click to view):</p>
+        ${grid([{ label: "snapshot", get: (r) => esc(shortId(r.snapshot_id)) }, { label: "seq", key: "sequence_number" },
+                { label: "", get: (r) => (nb.prev && r.snapshot_id === nb.prev.snapshot_id ? "last before this one" : nb.next && r.snapshot_id === nb.next.snapshot_id ? "next after this one" : "") }],
+          nb.refs, { rowClass: () => "clickable", rowAttr: (r) => `data-goto-snap="${esc(r.snapshot_id)}"` })}`;
+    })() : "";
+    setDetail(`<h2>${mf.content === "DELETES" ? "Delete" : "Data"} manifest${mf.ghost ? ' <span class="badge ghost">NOT REFERENCED</span>' : ""}</h2><div class="path">${esc(relPath(mf.path))}</div>${ghostInfo}
       <p class="explain">An Avro file listing files plus per-file statistics. Each entry has a status: <b>ADDED</b> or <b>DELETED</b> by the snapshot that wrote this manifest, or <b>EXISTING</b> when rewritten from an older manifest. Manifests are immutable, so when a later snapshot <b>reuses</b> this manifest its entries still say ADDED. The <code>snapshot</code> column tells you which commit added them.</p>
       ${kvTable({ added_snapshot_id: mf.added_snapshot_id, sequence_number: mf.sequence_number, min_sequence_number: mf.min_sequence_number, partition_spec_id: mf.partition_spec_id, size: bytes(mf.size), added_rows: mf.added_rows_count, existing_rows: mf.existing_rows_count, deleted_rows: mf.deleted_rows_count })}
       <h4>entries</h4>
@@ -595,6 +673,7 @@ async function showNode(d) {
         { label: "seq", key: "data_sequence_number" },
         { label: "partition", get: (r) => esc(fmt(r.partition)) },
       ], mf.entries, { rowClass: () => "clickable", rowAttr: (r, j) => `data-file-idx="${d.idx}" data-file-j="${j}"` })}`);
+    document.querySelectorAll("[data-goto-snap]").forEach((row) => row.addEventListener("click", () => gotoSnapshot(row.dataset.gotoSnap)));
     document.querySelectorAll("[data-file-j]").forEach((row) =>
       row.addEventListener("click", () => {
         const n = document.querySelector(`#tree [data-node="file"][data-idx="${row.dataset.fileIdx}"][data-j="${row.dataset.fileJ}"]`);
@@ -603,13 +682,14 @@ async function showNode(d) {
     return;
   }
   if (d.node === "file") {
-    const e = t.manifests[+d.idx].entries[+d.j];
+    const mfOfFile = allManifests()[+d.idx];
+    const e = mfOfFile.entries[+d.j];
     const isDel = e.content !== "DATA";
     const stats = Object.keys({ ...e.lower_bounds, ...e.value_counts }).map((c) => ({
       column: c, values: e.value_counts[c] ?? "—", nulls: e.null_value_counts[c] ?? "—", min: e.lower_bounds[c], max: e.upper_bounds[c],
     }));
-    const eff = effStatus(e, t.snapshot);
-    const head = `<h2>${isDel ? "Delete file" : "Data file"} <span class="badge ${eff}">${eff.toUpperCase()}</span></h2>
+    const eff = mfOfFile.ghost ? "ghost" : effStatus(e, t.snapshot);
+    const head = `<h2>${isDel ? "Delete file" : "Data file"} <span class="badge ${eff}">${mfOfFile.ghost ? "IN A MANIFEST NOT REFERENCED HERE" : eff.toUpperCase()}</span></h2>
       <div class="path">${esc(relPath(e.file_path))}</div>
       ${isDel
         ? `<p class="explain">A <b>position delete file</b> (merge-on-read): each row says <i>"row <code>pos</code> of <code>file_path</code> is deleted"</i>. Readers apply it to every data file with a data sequence number ≤ ${e.data_sequence_number}.${e.references_data_file ? ` It references one data file: <code>${esc(fileName(e.references_data_file))}</code>.` : ""}</p>`
@@ -667,6 +747,11 @@ function openFromHash() {
   for (const action of m[1].split(",")) {
     const [node, a, b] = action.split(":");
     if (node === "rows") { showRows().catch((e) => toast(e.message)); continue; }
+    if (node === "snap") {   // snap:<n> = view the n-th snapshot (0 = oldest)
+      const snaps = [...state.tree.snapshots].sort((x, y) => x.sequence_number - y.sequence_number);
+      if (snaps[+a]) gotoSnapshot(snaps[+a].snapshot_id);
+      continue;
+    }
     if (node === "pin") {
       const n = document.querySelector(b === undefined ? `#tree [data-node="manifest"][data-idx="${a}"]` : `#tree [data-node="file"][data-idx="${a}"][data-j="${b}"]`);
       if (n && !pinOf(n.dataset.path)) togglePin(n.dataset.path, n.dataset.kind);
@@ -799,6 +884,11 @@ async function poll() {
     } catch { $("#live").classList.add("off"); }
   }
   setTimeout(poll, 3000);
+}
+
+function gotoSnapshot(id) {
+  state.selectedSnapshot = String(id) === String(state.tree.metadata.current_snapshot_id) ? null : String(id);
+  loadTree().catch((e) => toast(e.message));
 }
 
 // ------------------------------------------------------------------ floating panels

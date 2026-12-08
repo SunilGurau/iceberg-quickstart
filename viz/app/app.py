@@ -365,36 +365,40 @@ def tree(ident: str, snapshot_id: Optional[int] = None):
     tree_out["metadata"]["size"] = sizes.get(t.metadata_location)
     tree_out["snapshot"] = {**_snapshot(snap), "manifest_list_size": sizes.get(snap.manifest_list)}
 
-    data_sizes_needed = []
-    for m in manifests:
-        entries = m.fetch_manifest_entry(t.io, discard_deleted=False)
-        mo = {
-            "path": m.manifest_path,
-            "size": sizes.get(m.manifest_path, m.manifest_length),
-            "content": m.content.name,
-            "partition_spec_id": m.partition_spec_id,
-            "added_snapshot_id": m.added_snapshot_id,
-            "sequence_number": m.sequence_number,
-            "min_sequence_number": m.min_sequence_number,
-            "added_files_count": m.added_files_count,
-            "existing_files_count": m.existing_files_count,
-            "deleted_files_count": m.deleted_files_count,
-            "added_rows_count": m.added_rows_count,
-            "existing_rows_count": m.existing_rows_count,
-            "deleted_rows_count": m.deleted_rows_count,
-            "partition_summaries": _partition_summaries(t, m),
-            "entries": [_entry(t, schema, e) for e in entries[:MAX_ENTRIES_PER_MANIFEST]],
-            "truncated": max(0, len(entries) - MAX_ENTRIES_PER_MANIFEST),
-        }
-        data_sizes_needed += [e["file_path"] for e in mo["entries"]]
-        tree_out["manifests"].append(mo)
+    tree_out["manifests"] = [_manifest_out(t, schema, m, sizes.get(m.manifest_path)) for m in manifests]
+    _mark_existing(tree_out["manifests"])
+    return respond(tree_out)
 
-    # does the physical file still exist? (expired snapshots may reference deleted files)
-    present = file_sizes(data_sizes_needed)
-    for mo in tree_out["manifests"]:
+
+def _manifest_out(t, schema, m, size: Optional[int]) -> dict:
+    """A manifest (from a manifest list) with all of its entries, as the frontend draws it."""
+    entries = m.fetch_manifest_entry(t.io, discard_deleted=False)
+    return {
+        "path": m.manifest_path,
+        "size": size if size is not None else m.manifest_length,
+        "content": m.content.name,
+        "partition_spec_id": m.partition_spec_id,
+        "added_snapshot_id": m.added_snapshot_id,
+        "sequence_number": m.sequence_number,
+        "min_sequence_number": m.min_sequence_number,
+        "added_files_count": m.added_files_count,
+        "existing_files_count": m.existing_files_count,
+        "deleted_files_count": m.deleted_files_count,
+        "added_rows_count": m.added_rows_count,
+        "existing_rows_count": m.existing_rows_count,
+        "deleted_rows_count": m.deleted_rows_count,
+        "partition_summaries": _partition_summaries(t, m),
+        "entries": [_entry(t, schema, e) for e in entries[:MAX_ENTRIES_PER_MANIFEST]],
+        "truncated": max(0, len(entries) - MAX_ENTRIES_PER_MANIFEST),
+    }
+
+
+def _mark_existing(manifests: list[dict]) -> None:
+    """Flag entries whose file is gone from storage (expired snapshots / orphan cleanup)."""
+    present = file_sizes([e["file_path"] for mo in manifests for e in mo["entries"]])
+    for mo in manifests:
         for e in mo["entries"]:
             e["exists_in_storage"] = e["file_path"] in present
-    return respond(tree_out)
 
 
 @app.post("/api/tables/{ident}/presence")
@@ -438,6 +442,29 @@ def presence(ident: str, req: PresenceRequest):
                     }
         out[str(sid)] = states
     return respond({"presence": out})
+
+
+@app.get("/api/tables/{ident}/manifest")
+def manifest_by_path(ident: str, path: str):
+    """One manifest by path, whether or not the viewed snapshot references it, plus every
+    snapshot that does reference it. Used to draw pinned manifests as 'ghosts'."""
+    t = load(ident)
+    found = None
+    referenced_by = []
+    for snap in t.metadata.snapshots:
+        for m in _cached_manifests(t, snap):
+            if m["path"] == path:
+                referenced_by.append({"snapshot_id": snap.snapshot_id, "sequence_number": snap.sequence_number})
+                found = found or m["obj"]
+    exists = path in file_sizes([path])
+    if found is None:
+        return respond({"path": path, "found": False, "exists_in_storage": exists, "referenced_by": []})
+    if not exists:
+        return respond({"path": path, "found": True, "exists_in_storage": False, "referenced_by": referenced_by,
+                        "added_snapshot_id": found.added_snapshot_id, "content": found.content.name, "entries": []})
+    mo = _manifest_out(t, t.schema(), found, None)
+    _mark_existing([mo])
+    return respond({**mo, "found": True, "exists_in_storage": True, "referenced_by": referenced_by})
 
 
 @app.get("/api/file/json")
