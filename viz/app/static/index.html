@@ -9,81 +9,121 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 11l3 3-2 6 7-3 7 3-2-6 3-3z" fill="currentColor"/></svg>
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 11l3 3-2 6 7-3 7 3-2-6 3-3z" fill="currentColor"/></svg>
       <span>Iceberg Metadata Explorer</span>
     </div>
-    <label class="field">
-      <span>Table</span>
-      <select id="tableSelect"></select>
-    </label>
-    <button id="refreshBtn" class="btn ghost" title="Reload">↻ Refresh</button>
+    <select id="tableSelect" title="Table"></select>
+    <button id="refreshBtn" class="btn dark" title="Reload tables and metadata">↻</button>
     <div class="spacer"></div>
-    <div class="demo">
-      <label class="check"><input type="checkbox" id="demoPartitioned"> partitioned by category</label>
-      <button id="demoBtn" class="btn">New demo table</button>
-    </div>
+    <button id="focusBtn" class="btn dark" title="Collapse / restore all floating panels (F)">⤢ Focus</button>
+    <label class="check"><input type="checkbox" id="demoPartitioned"> partitioned</label>
+    <button id="demoBtn" class="btn dark">New demo table</button>
     <div id="live" class="live" title="Polling the catalog for new commits every 3 s"><i></i>live</div>
   </header>
 
-  <section class="ops">
-    <div class="ops-left">
-      <div class="label">Write mode for the next commit</div>
-      <div class="segmented" id="modeSeg">
-        <button data-mode="copy-on-write">Copy-on-write</button>
-        <button data-mode="merge-on-read">Merge-on-read</button>
+  <div class="stage" id="stage">
+    <!-- the visualization: fills the whole stage -->
+    <section class="canvas" id="canvas">
+      <div class="world" id="world">
+        <div class="col-heads">
+          <div>Catalog</div><div>Table metadata</div><div>Manifest list</div><div>Manifests</div><div>Data &amp; delete files</div>
+        </div>
+        <div class="tree" id="tree"></div>
       </div>
-      <div class="current-mode" id="currentMode"></div>
-      <div class="label" style="margin-top:12px">Operation</div>
-      <div class="tabs" id="opTabs">
-        <button data-op="insert">INSERT</button>
-        <button data-op="update">UPDATE</button>
-        <button data-op="delete">DELETE</button>
-        <button data-op="merge">MERGE</button>
-        <button data-op="maintenance">COMPACT</button>
-      </div>
-    </div>
-    <div class="ops-mid">
-      <textarea id="sql" spellcheck="false"></textarea>
-      <div class="hint" id="hint"></div>
-    </div>
-    <div class="ops-right">
-      <button id="commitBtn" class="btn primary big">Commit ▶</button>
-      <div id="commitStatus" class="commit-status"></div>
-    </div>
-  </section>
+    </section>
 
-  <section class="timeline-wrap">
-    <div class="timeline-head">
-      <span class="label">Snapshots</span>
-      <span class="muted" id="timelineNote"></span>
-      <div class="spacer"></div>
-      <button id="rowsBtn" class="btn ghost small">Show table rows at this snapshot</button>
-    </div>
-    <div class="timeline" id="timeline"></div>
-  </section>
-
-  <main class="main">
-    <div class="tree-scroll" id="treeScroll">
-      <div class="col-heads">
-        <div>Catalog</div><div>Table metadata</div><div>Manifest list</div><div>Manifests</div><div>Data &amp; delete files</div>
+    <!-- floating: snapshot timeline -->
+    <div class="float timeline-bar" id="timelineBar">
+      <div class="float-head">
+        <button class="collapse" data-collapse="timelineBar" title="Collapse">▾</button>
+        <span class="label">Snapshots</span>
+        <span class="muted small" id="timelineNote"></span>
+        <div class="spacer"></div>
+        <button id="rowsBtn" class="btn small">Table rows at this snapshot</button>
       </div>
-      <div class="tree" id="tree"></div>
-      <div class="legend">
-        <span><b class="sw added"></b>added in this snapshot</span>
-        <span><b class="sw existing"></b>existing (carried over)</span>
-        <span><b class="sw deleted"></b>removed in this snapshot</span>
+      <div class="float-body"><div class="timeline" id="timeline"></div></div>
+    </div>
+
+    <!-- floating: left dock -->
+    <div class="dock" id="dock">
+      <div class="float" id="commitPanel">
+        <div class="float-head">
+          <button class="collapse" data-collapse="commitPanel" title="Collapse">▾</button>
+          <span class="label">Commit</span>
+          <span class="mode-pill" id="modePill"></span>
+        </div>
+        <div class="float-body">
+          <div class="segmented" id="modeSeg">
+            <button data-mode="copy-on-write">Copy-on-write</button>
+            <button data-mode="merge-on-read">Merge-on-read</button>
+          </div>
+          <div class="current-mode" id="currentMode"></div>
+          <div class="tabs" id="opTabs">
+            <button data-op="insert">INSERT</button>
+            <button data-op="update">UPDATE</button>
+            <button data-op="delete">DELETE</button>
+            <button data-op="merge">MERGE</button>
+            <button data-op="maintenance">COMPACT</button>
+          </div>
+          <textarea id="sql" spellcheck="false"></textarea>
+          <div class="hint" id="hint"></div>
+          <button id="commitBtn" class="btn primary block">Commit ▶ <span class="kbd">Ctrl+Enter</span></button>
+          <div id="commitStatus" class="commit-status"></div>
+        </div>
+      </div>
+
+      <div class="float" id="pinPanel">
+        <div class="float-head">
+          <button class="collapse" data-collapse="pinPanel" title="Collapse">▾</button>
+          <span class="label">Pinned <span id="pinCount"></span></span>
+        </div>
+        <div class="float-body">
+          <div id="pins" class="pins"></div>
+          <div class="pin-help">
+            Pin with <span class="pin-ico">📌</span> on a card. Markers under each snapshot:
+            <span class="glyphs">
+              <span><b class="mark added" style="--pc:#64748b">+</b>written</span>
+              <span><b class="mark present" style="--pc:#64748b"></b>reused</span>
+              <span><b class="mark removed" style="--pc:#64748b">×</b>removed</span>
+              <span><b class="mark absent" style="--pc:#64748b"></b>absent</span>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- floating: canvas controls -->
+    <div class="zoombar">
+      <button id="zoomOut" title="Zoom out (-)">−</button>
+      <span id="zoomLevel">100%</span>
+      <button id="zoomIn" title="Zoom in (+)">+</button>
+      <button id="zoomFit" title="Fit the tree into the free space (0)">Fit</button>
+      <button id="zoom100" title="Actual size">1:1</button>
+    </div>
+    <div class="float legend" id="legend">
+      <div class="float-head">
+        <button class="collapse" data-collapse="legend" title="Collapse">▾</button>
+        <span class="label">Legend</span>
+      </div>
+      <div class="float-body legend-body">
+        <span><b class="sw added"></b>added by this snapshot</span>
+        <span><b class="sw existing"></b>carried over</span>
+        <span><b class="sw deleted"></b>removed by this snapshot</span>
         <span><b class="sw delfile"></b>delete file</span>
-        <span><svg width="34" height="10"><path d="M2 5 H32" stroke="#e11d48" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg> delete file → data file it masks</span>
+        <span><svg width="26" height="8"><path d="M1 4 H25" stroke="#e11d48" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg>masks rows of</span>
+        <span class="muted">drag: pan · wheel: zoom · F: focus</span>
       </div>
     </div>
+
+    <!-- floating: details drawer (overlays the canvas) -->
     <aside class="detail" id="detail">
-      <div class="detail-empty">
-        <h3>Click any node</h3>
-        <p>Open the raw <b>metadata.json</b>, the <b>manifest list</b> and <b>manifest</b> entries with their column stats, or the rows inside a <b>data / delete file</b>.</p>
-        <p>Pick a write mode and an operation above, then commit and watch the tree change.</p>
+      <div class="detail-head">
+        <span class="label">Details</span>
+        <button id="detailClose" class="icon-btn" title="Close (Esc)">✕</button>
       </div>
+      <div class="detail-body" id="detailBody"></div>
     </aside>
-  </main>
+  </div>
 
   <div id="toast" class="toast"></div>
   <script src="/static/app.js"></script>

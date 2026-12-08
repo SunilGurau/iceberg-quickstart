@@ -56,14 +56,19 @@ REST catalog ─► metadata.json ─► manifest list (one per snapshot) ─►
 * **Choose the write mode**, *Copy-on-write* or *Merge-on-read*, then an operation (**INSERT / UPDATE / DELETE / MERGE / COMPACT**). Edit the SQL and press **Commit** (or Ctrl+Enter). If the mode differs from the table's, the app sets `write.delete/update/merge.mode` first, then runs your statement on Spark.
 * **The snapshot timeline** shows every snapshot with its operation and file deltas. Click one to see *its* manifest list, manifests and files (time travel for metadata). Snapshots that are no longer ancestors of `main` (e.g. after a rollback) are faded.
 * **Colours:** green = added by the snapshot you're viewing, grey = carried over, red/dashed = removed by this snapshot, pink = delete files. A dashed red curve links a position-delete file to the data file whose rows it masks.
-* **Click any node** for details: the raw `metadata.json` (and older versions via the catalog node), the manifest-list rows, manifest entries with decoded column stats, and the **rows of a data file**, with rows masked by delete files struck through. *Show table rows at this snapshot* shows what a reader sees.
+* **Click any node** to open the details drawer: the raw `metadata.json` (and older versions via the catalog node), the manifest-list rows, manifest entries with decoded column stats, and the **rows of a data file**, with rows masked by delete files struck through. *Table rows at this snapshot* shows what a reader sees. Close the drawer (✕) to give the canvas the full width.
+* **Pin manifests and files** with the 📌 on their card to follow them across snapshots. Each pin gets a colour and a tag (P1, P2, …). Pinned cards are outlined in every snapshot they appear in, and every snapshot in the timeline gets one marker per pin: **filled +** = written/added by that snapshot, **dot** = reused / carried over, **red ×** = removed, **faint** = not part of it. The *Pinned* list in the sidebar says what happens to each pin in the snapshot you're viewing, including whether a file sits in a reused or a newly written manifest. Click a pin to centre it on the canvas. Pins are saved per table in the browser.
+* **Pan and zoom the canvas:** drag the background to pan, use the mouse wheel to zoom around the cursor, or the − / + / **Fit** / **1:1** buttons (keys `+`, `-`, `0` = fit).
+* **Layout:** the canvas fills the window. The snapshot timeline, the *Commit* and *Pinned* panels and the legend float on top and each collapses with its ▾. **⤢ Focus** (or `F`) collapses them all, and pressing it again restores them. The details drawer slides over the canvas (`Esc` closes it). *Fit* sizes the tree to the space the open panels leave free.
 * **Live:** the page polls the catalog every 3 s, so commits made from a notebook or `spark-sql` appear too.
 
-Things to try: run a COW `UPDATE` (the file is rewritten: one DELETED, one ADDED), switch to MOR and run `DELETE` (only a delete file appears; open the data file to see the masked row), run a few more MOR commits, then **COMPACT** and watch everything collapse into one file.
+Things to try: create the demo table and **pin its data file and manifest**. Run a MOR `DELETE`: both pins stay (the manifest is *reused*, the file is *carried over*) and only a delete file appears. Run a COW `UPDATE`: the pinned file is *removed* and a rewritten copy added. Run a few more MOR commits, then **COMPACT**, and read the markers along the timeline.
 
 How it works: `viz/app/app.py` (FastAPI) reads metadata with PyIceberg straight from the catalog and object store, and sends writes to the **Spark Thrift server** already running in `spark-iceberg` (port 10000), so no second Spark is started. The frontend (`viz/app/static/`) is plain HTML/CSS/JS with no build step. After editing it, run `docker compose up -d --build iceberg-viz`.
 
 > Snapshot ids are shown as strings in the JSON viewer: they are 64-bit integers, too large for JavaScript numbers.
+>
+> Deep links (handy for demos): `http://localhost:8050/#open=pin:0,pin:0:0,file:0:0` pins manifest 0 and its first file, then opens that file. Other actions: `metadata`, `mlist`, `manifest:<i>`, `rows`.
 
 ## Notebooks
 

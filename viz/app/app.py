@@ -258,6 +258,41 @@ class DemoRequest(BaseModel):
     partitioned: bool = False
 
 
+class PresenceRequest(BaseModel):
+    paths: list[str]
+
+
+# Manifest lists and manifests are immutable once written, so their parsed contents can be cached forever.
+_manifest_list_cache: dict[str, list[dict]] = {}
+_manifest_cache: dict[str, list[dict]] = {}
+_cache_lock = threading.Lock()
+
+
+def _cached_manifests(table, snap) -> list[dict]:
+    with _cache_lock:
+        hit = _manifest_list_cache.get(snap.manifest_list)
+    if hit is None:
+        hit = [
+            {"path": m.manifest_path, "added_snapshot_id": m.added_snapshot_id, "content": m.content.name, "obj": m}
+            for m in snap.manifests(table.io)
+        ]
+        with _cache_lock:
+            _manifest_list_cache[snap.manifest_list] = hit
+    return hit
+
+
+def _cached_entries(table, manifest: dict) -> list[dict]:
+    with _cache_lock:
+        hit = _manifest_cache.get(manifest["path"])
+    if hit is None:
+        hit = [
+            {"file_path": e.data_file.file_path, "status": e.status.name, "snapshot_id": e.snapshot_id}
+            for e in manifest["obj"].fetch_manifest_entry(table.io, discard_deleted=False)
+        ]
+        with _cache_lock:
+            _manifest_cache[manifest["path"]] = hit
+    return hit
+
 @app.get("/")
 def index():
     return FileResponse(STATIC / "index.html")
@@ -360,6 +395,49 @@ def tree(ident: str, snapshot_id: Optional[int] = None):
         for e in mo["entries"]:
             e["exists_in_storage"] = e["file_path"] in present
     return respond(tree_out)
+
+
+@app.post("/api/tables/{ident}/presence")
+def presence(ident: str, req: PresenceRequest):
+    """For every snapshot, the state of each pinned manifest / file path in it:
+       manifests: new (written by this snapshot) | reused | absent
+       files    : added | present (carried over) | removed (DELETED entry) | absent
+    plus which manifest holds the file."""
+    t = load(ident)
+    wanted = set(req.paths[:50])
+    out: dict[str, dict] = {}
+    for snap in t.metadata.snapshots:
+        sid = snap.snapshot_id
+        states: dict[str, dict] = {}
+        for m in _cached_manifests(t, snap):
+            if m["path"] in wanted:
+                states[m["path"]] = {
+                    "kind": "manifest",
+                    "state": "new" if m["added_snapshot_id"] == sid else "reused",
+                    "added_by": m["added_snapshot_id"],
+                }
+            for e in _cached_entries(t, m):
+                if e["file_path"] not in wanted:
+                    continue
+                if e["status"] == "DELETED":
+                    st = "removed"
+                elif e["status"] == "ADDED" and e["snapshot_id"] == sid:
+                    st = "added"
+                else:
+                    st = "present"
+                prev = states.get(e["file_path"])
+                # a path can appear in two manifests of one snapshot (e.g. DELETED in one): keep the most telling state
+                rank = {"added": 3, "removed": 2, "present": 1}
+                if prev is None or rank[st] > rank.get(prev["state"], 0):
+                    states[e["file_path"]] = {
+                        "kind": "file",
+                        "state": st,
+                        "manifest": m["path"],
+                        "manifest_reused": m["added_snapshot_id"] != sid,
+                        "entry_status": e["status"],
+                    }
+        out[str(sid)] = states
+    return respond({"presence": out})
 
 
 @app.get("/api/file/json")
