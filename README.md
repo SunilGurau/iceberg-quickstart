@@ -18,6 +18,7 @@ A local, fully containerised lab for learning how **Apache Iceberg** works under
 | `rest` | `apache/iceberg-rest-fixture:1.8.1` | Iceberg REST catalog: stores the pointer to each table's current `metadata.json` (SQLite, persisted) |
 | `rustfs` | `rustfs/rustfs` | S3-compatible object store holding all data and metadata files |
 | `createbucket` | `amazon/aws-cli` | one-shot job that creates the `warehouse` bucket |
+| `iceberg-viz` | built from `viz/` | **Iceberg Metadata Explorer** web UI (see below) |
 
 ## Requirements
 
@@ -35,12 +36,34 @@ Then open **http://localhost:8888** and start with `00_setup_and_architecture.ip
 | What | URL | Login |
 |---|---|---|
 | Jupyter | http://localhost:8888 | none |
+| **Iceberg Metadata Explorer** | http://localhost:8050 | none |
 | Spark application UI (running notebook) | http://localhost:4041 (4042 for a second one; 4040 is the Thrift server) | |
 | Spark master UI | http://localhost:8090 | |
 | Spark history server | http://localhost:18080 | |
 | RustFS console: browse the raw files | http://localhost:9001 | `admin` / `password` |
 | REST catalog API | http://localhost:8181/v1/namespaces | |
 | Spark Thrift (JDBC) | `jdbc:hive2://localhost:10000` | |
+
+## Iceberg Metadata Explorer (http://localhost:8050)
+
+A web UI that draws a table's metadata as a tree and updates it as you commit:
+
+```
+REST catalog ─► metadata.json ─► manifest list (one per snapshot) ─► manifests ─► data & delete files
+```
+
+* **Pick a table** (or click **New demo table**: 8 rows in one data file, optionally partitioned by `category`).
+* **Choose the write mode**, *Copy-on-write* or *Merge-on-read*, then an operation (**INSERT / UPDATE / DELETE / MERGE / COMPACT**). Edit the SQL and press **Commit** (or Ctrl+Enter). If the mode differs from the table's, the app sets `write.delete/update/merge.mode` first, then runs your statement on Spark.
+* **The snapshot timeline** shows every snapshot with its operation and file deltas. Click one to see *its* manifest list, manifests and files (time travel for metadata). Snapshots that are no longer ancestors of `main` (e.g. after a rollback) are faded.
+* **Colours:** green = added by the snapshot you're viewing, grey = carried over, red/dashed = removed by this snapshot, pink = delete files. A dashed red curve links a position-delete file to the data file whose rows it masks.
+* **Click any node** for details: the raw `metadata.json` (and older versions via the catalog node), the manifest-list rows, manifest entries with decoded column stats, and the **rows of a data file**, with rows masked by delete files struck through. *Show table rows at this snapshot* shows what a reader sees.
+* **Live:** the page polls the catalog every 3 s, so commits made from a notebook or `spark-sql` appear too.
+
+Things to try: run a COW `UPDATE` (the file is rewritten: one DELETED, one ADDED), switch to MOR and run `DELETE` (only a delete file appears; open the data file to see the masked row), run a few more MOR commits, then **COMPACT** and watch everything collapse into one file.
+
+How it works: `viz/app/app.py` (FastAPI) reads metadata with PyIceberg straight from the catalog and object store, and sends writes to the **Spark Thrift server** already running in `spark-iceberg` (port 10000), so no second Spark is started. The frontend (`viz/app/static/`) is plain HTML/CSS/JS with no build step. After editing it, run `docker compose up -d --build iceberg-viz`.
+
+> Snapshot ids are shown as strings in the JSON viewer: they are 64-bit integers, too large for JavaScript numbers.
 
 ## Notebooks
 
@@ -69,6 +92,9 @@ Each notebook creates its own tables in the `demo.lab` namespace and can be run 
 ├── docker-compose.yml        # the 4 services
 ├── conf/
 │   └── spark-defaults.conf   # how Spark is wired to Iceberg (read it, it is commented)
+├── viz/                      # Iceberg Metadata Explorer (FastAPI + static frontend)
+│   ├── Dockerfile
+│   └── app/{app.py, static/}
 └── notebooks/                # mounted into the container: edits are saved on your machine
     ├── 00_… – 10_….ipynb
     └── iceberg_helpers.py

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Iceberg Metadata Explorer</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 11l3 3-2 6 7-3 7 3-2-6 3-3z" fill="currentColor"/></svg>
+      <span>Iceberg Metadata Explorer</span>
+    </div>
+    <label class="field">
+      <span>Table</span>
+      <select id="tableSelect"></select>
+    </label>
+    <button id="refreshBtn" class="btn ghost" title="Reload">↻ Refresh</button>
+    <div class="spacer"></div>
+    <div class="demo">
+      <label class="check"><input type="checkbox" id="demoPartitioned"> partitioned by category</label>
+      <button id="demoBtn" class="btn">New demo table</button>
+    </div>
+    <div id="live" class="live" title="Polling the catalog for new commits every 3 s"><i></i>live</div>
+  </header>
+
+  <section class="ops">
+    <div class="ops-left">
+      <div class="label">Write mode for the next commit</div>
+      <div class="segmented" id="modeSeg">
+        <button data-mode="copy-on-write">Copy-on-write</button>
+        <button data-mode="merge-on-read">Merge-on-read</button>
+      </div>
+      <div class="current-mode" id="currentMode"></div>
+      <div class="label" style="margin-top:12px">Operation</div>
+      <div class="tabs" id="opTabs">
+        <button data-op="insert">INSERT</button>
+        <button data-op="update">UPDATE</button>
+        <button data-op="delete">DELETE</button>
+        <button data-op="merge">MERGE</button>
+        <button data-op="maintenance">COMPACT</button>
+      </div>
+    </div>
+    <div class="ops-mid">
+      <textarea id="sql" spellcheck="false"></textarea>
+      <div class="hint" id="hint"></div>
+    </div>
+    <div class="ops-right">
+      <button id="commitBtn" class="btn primary big">Commit ▶</button>
+      <div id="commitStatus" class="commit-status"></div>
+    </div>
+  </section>
+
+  <section class="timeline-wrap">
+    <div class="timeline-head">
+      <span class="label">Snapshots</span>
+      <span class="muted" id="timelineNote"></span>
+      <div class="spacer"></div>
+      <button id="rowsBtn" class="btn ghost small">Show table rows at this snapshot</button>
+    </div>
+    <div class="timeline" id="timeline"></div>
+  </section>
+
+  <main class="main">
+    <div class="tree-scroll" id="treeScroll">
+      <div class="col-heads">
+        <div>Catalog</div><div>Table metadata</div><div>Manifest list</div><div>Manifests</div><div>Data &amp; delete files</div>
+      </div>
+      <div class="tree" id="tree"></div>
+      <div class="legend">
+        <span><b class="sw added"></b>added in this snapshot</span>
+        <span><b class="sw existing"></b>existing (carried over)</span>
+        <span><b class="sw deleted"></b>removed in this snapshot</span>
+        <span><b class="sw delfile"></b>delete file</span>
+        <span><svg width="34" height="10"><path d="M2 5 H32" stroke="#e11d48" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg> delete file → data file it masks</span>
+      </div>
+    </div>
+    <aside class="detail" id="detail">
+      <div class="detail-empty">
+        <h3>Click any node</h3>
+        <p>Open the raw <b>metadata.json</b>, the <b>manifest list</b> and <b>manifest</b> entries with their column stats, or the rows inside a <b>data / delete file</b>.</p>
+        <p>Pick a write mode and an operation above, then commit and watch the tree change.</p>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

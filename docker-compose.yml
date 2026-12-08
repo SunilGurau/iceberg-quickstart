@@ -4,6 +4,7 @@
 #   rest          : Iceberg REST catalog - maps table name -> current metadata.json
 #   rustfs        : S3-compatible object store (MinIO-compatible) holding all files
 #   createbucket  : one-shot job that creates the `warehouse` bucket, then exits
+#   iceberg-viz   : web UI that visualizes a table's metadata tree (http://localhost:8050)
 #
 # Start:  docker compose up -d        Stop: docker compose down
 # Reset all data:                     docker compose down -v
@@ -37,6 +38,25 @@ services:
       - "4042:4042"   # ...of a second notebook running at the same time
       - "18080:18080" # Spark history server
       - "10000:10000" # Spark Thrift server (JDBC: jdbc:hive2://localhost:10000)
+
+  iceberg-viz:
+    # Web UI that draws metadata.json -> manifest list -> manifests -> files as a tree.
+    # Reads with PyIceberg; commits SQL through the Spark Thrift server of spark-iceberg.
+    build: ./viz
+    image: iceberg-playground/viz:latest
+    container_name: iceberg-viz
+    depends_on:
+      - spark-iceberg
+      - rest
+    networks: [iceberg_net]
+    environment:
+      <<: *aws-env
+      REST_URI: http://rest:8181
+      S3_ENDPOINT: http://rustfs:9000
+      THRIFT_HOST: spark-iceberg
+      THRIFT_PORT: "10000"
+    ports:
+      - "8050:8050"   # Iceberg Metadata Explorer
 
   rest:
     image: apache/iceberg-rest-fixture:1.8.1   # keep in step with the Iceberg version in spark-iceberg
